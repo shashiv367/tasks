@@ -1,11 +1,10 @@
 // src/notifications/notificationHelper.ts
 import Constants, { ExecutionEnvironment } from 'expo-constants';
-import { Platform, Linking, AppState } from 'react-native';
+import { Platform, Linking } from 'react-native';
 import type {
   TimestampTrigger,
   NotificationSettings,
   Event,
-  EventType,
 } from '@notifee/react-native';
 
 import type { Task } from '../storage/taskStorage';
@@ -15,13 +14,28 @@ export const isExpoGo =
   Constants.appOwnership === 'expo' ||
   Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
 
-const CHANNEL_ID = 'task-alarms-v1';
-
 export const notificationsSupported = !isExpoGo;
 
-// Safe dynamic accessor for Notifee to prevent native crash in Expo Go
-const getNotifeeModule = (): any => {
+const CHANNEL_ID = 'task-alarms-v1';
+const AUTHORIZED_STATUS = 1;
+const ENABLED_SETTING = 1;
+
+let isBackgroundHandlerRegistered = false;
+
+interface NotifeeBundle {
+  notifee: typeof import('@notifee/react-native').default;
+  AndroidImportance: typeof import('@notifee/react-native').AndroidImportance;
+  AndroidVisibility: typeof import('@notifee/react-native').AndroidVisibility;
+  TriggerType: typeof import('@notifee/react-native').TriggerType;
+  RepeatFrequency: typeof import('@notifee/react-native').RepeatFrequency;
+  AndroidCategory: typeof import('@notifee/react-native').AndroidCategory;
+  EventType: typeof import('@notifee/react-native').EventType;
+}
+
+// Safe dynamic accessor for Notifee to prevent native crashes in Expo Go
+const getNotifeeModule = (): NotifeeBundle | null => {
   if (isExpoGo) return null;
+
   try {
     const mod = require('@notifee/react-native');
     return {
@@ -31,7 +45,7 @@ const getNotifeeModule = (): any => {
       TriggerType: mod.TriggerType,
       RepeatFrequency: mod.RepeatFrequency,
       AndroidCategory: mod.AndroidCategory,
-      EventType: mod.EventType, // Add this
+      EventType: mod.EventType,
     };
   } catch {
     return null;
@@ -39,7 +53,8 @@ const getNotifeeModule = (): any => {
 };
 
 export const ensureNotifeeChannel = async (): Promise<void> => {
-  if (isExpoGo || Platform.OS !== 'android') return;
+  if (!notificationsSupported || Platform.OS !== 'android') return;
+
   const n = getNotifeeModule();
   if (!n) return;
 
@@ -61,15 +76,19 @@ export const ensureNotifeeChannel = async (): Promise<void> => {
 };
 
 export const requestFullScreenIntentPermission = async (): Promise<void> => {
-  if (isExpoGo || Platform.OS !== 'android') return;
+  if (!notificationsSupported || Platform.OS !== 'android') return;
+
   const n = getNotifeeModule();
   if (!n) return;
 
   try {
     const settings: NotificationSettings = await n.notifee.getNotificationSettings();
-    if (settings.authorizationStatus !== 1) return;
+    if (settings.authorizationStatus !== AUTHORIZED_STATUS) return;
 
     if (Platform.Version >= 34) {
+      const packageName =
+        Constants.expoConfig?.android?.package ?? 'com.shashi.tasks';
+
       darkAlert(
         'Enable Full-Screen Alarms',
         'For alarms to appear over other apps and on the lock screen, please enable "Full-screen intents" for this app in Settings.',
@@ -80,19 +99,22 @@ export const requestFullScreenIntentPermission = async (): Promise<void> => {
             onPress: () =>
               Linking.sendIntent(
                 'android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT',
-                [{ key: 'android.provider.extra.APP_PACKAGE', value: 'com.shashi.tasks' }]
+                [{ key: 'android.provider.extra.APP_PACKAGE', value: packageName }]
               ),
           },
         ]
       );
     }
   } catch {
-    // Not all devices support this; silently fail.
+    // Not supported on all devices; fail silently.
   }
 };
 
-export const requestPermission = async (showSettingsDialog = false): Promise<boolean> => {
-  if (isExpoGo) return false;
+export const requestPermission = async (
+  showSettingsDialog = false
+): Promise<boolean> => {
+  if (!notificationsSupported) return false;
+
   const n = getNotifeeModule();
   if (!n) return false;
 
@@ -100,12 +122,12 @@ export const requestPermission = async (showSettingsDialog = false): Promise<boo
     const settings: NotificationSettings = await n.notifee.getNotificationSettings();
     let status = settings.authorizationStatus;
 
-    if (status !== 1) {
+    if (status !== AUTHORIZED_STATUS) {
       const requested = await n.notifee.requestPermission();
       status = requested.authorizationStatus;
     }
 
-    if (status === 1) {
+    if (status === AUTHORIZED_STATUS) {
       await ensureNotifeeChannel();
       return true;
     }
@@ -128,33 +150,35 @@ export const requestPermission = async (showSettingsDialog = false): Promise<boo
       );
     }
   } catch {
-    // Silently handle
+    // Fail silently
   }
 
   return false;
 };
 
 export const checkPermissions = async (): Promise<boolean> => {
-  if (isExpoGo) return false;
+  if (!notificationsSupported) return false;
+
   const n = getNotifeeModule();
   if (!n) return false;
 
   try {
     const settings: NotificationSettings = await n.notifee.getNotificationSettings();
-    return settings.authorizationStatus === 1;
+    return settings.authorizationStatus === AUTHORIZED_STATUS;
   } catch {
     return false;
   }
 };
 
 export const checkAndRequestExactAlarmPermission = async (): Promise<boolean> => {
-  if (isExpoGo || Platform.OS !== 'android') return false;
+  if (!notificationsSupported || Platform.OS !== 'android') return false;
+
   const n = getNotifeeModule();
   if (!n) return false;
 
   try {
     const settings = await n.notifee.getNotificationSettings();
-    if (settings.android?.alarm === 1) {
+    if (settings.android?.alarm === ENABLED_SETTING) {
       return true;
     }
 
@@ -172,16 +196,15 @@ export const checkAndRequestExactAlarmPermission = async (): Promise<boolean> =>
       ]
     );
   } catch {
-    // Silently handle
+    // Fail silently
   }
 
   return false;
 };
 
-export const scheduleTaskAlarm = async (
-  task: Task
-): Promise<string | null> => {
-  if (isExpoGo) return null;
+export const scheduleTaskAlarm = async (task: Task): Promise<string | null> => {
+  if (!notificationsSupported) return null;
+
   const n = getNotifeeModule();
   if (!n) return null;
 
@@ -194,14 +217,16 @@ export const scheduleTaskAlarm = async (
       if (!hasAlarmPermission) return null;
     }
 
-    const date = new Date(task.reminderTime);
-    if (task.repeatType === 'once' && date.getTime() <= Date.now()) {
+    const triggerTime = new Date(task.reminderTime).getTime();
+    if (Number.isNaN(triggerTime)) return null;
+
+    if (task.repeatType === 'once' && triggerTime <= Date.now()) {
       return null;
     }
 
     const trigger: TimestampTrigger = {
       type: n.TriggerType?.TIMESTAMP ?? 0,
-      timestamp: date.getTime(),
+      timestamp: triggerTime,
       alarmManager: {
         allowWhileIdle: true,
       },
@@ -211,35 +236,36 @@ export const scheduleTaskAlarm = async (
       trigger.repeatFrequency = n.RepeatFrequency?.DAILY ?? 1;
     }
 
-    return await n.notifee.createTriggerNotification({
-      id: task.id,
-      title: task.title,
-      body: task.description || "It's time",
-      android: {
-        channelId: CHANNEL_ID,
-        category: n.AndroidCategory?.ALARM ?? 'alarm',
-        importance: n.AndroidImportance?.HIGH ?? 4,
-        visibility: n.AndroidVisibility?.PUBLIC ?? 1,
-        sound: 'default',
-        fullScreenAction: { 
-          id: 'default', 
-          launchActivity: 'default',
-          // This makes it open the app
-        },
-        pressAction: { 
-          id: 'default', 
-          launchActivity: 'default' 
-        },
-        // Add action buttons on the notification
-        actions: [
-          {
-            title: 'Open',
-            pressAction: { id: 'open-alarm' },
+    return await n.notifee.createTriggerNotification(
+      {
+        id: task.id,
+        title: task.title,
+        body: task.description || "It's time",
+        android: {
+          channelId: CHANNEL_ID,
+          category: n.AndroidCategory?.ALARM ?? 'alarm',
+          importance: n.AndroidImportance?.HIGH ?? 4,
+          visibility: n.AndroidVisibility?.PUBLIC ?? 1,
+          sound: 'default',
+          fullScreenAction: {
+            id: 'default',
+            launchActivity: 'default',
           },
-        ],
+          pressAction: {
+            id: 'default',
+            launchActivity: 'default',
+          },
+          actions: [
+            {
+              title: 'Open',
+              pressAction: { id: 'open-alarm' },
+            },
+          ],
+        },
+        data: { taskId: task.id },
       },
-      data: { taskId: task.id },
-    }, trigger);
+      trigger
+    );
   } catch (error) {
     console.error('Error scheduling notifee alarm:', error);
     return null;
@@ -249,7 +275,8 @@ export const scheduleTaskAlarm = async (
 export const cancelTaskAlarm = async (
   notificationId?: string | null
 ): Promise<void> => {
-  if (isExpoGo || !notificationId) return;
+  if (!notificationsSupported || !notificationId) return;
+
   const n = getNotifeeModule();
   if (!n) return;
 
@@ -260,50 +287,45 @@ export const cancelTaskAlarm = async (
   }
 };
 
-// ========== NEW: Setup notification event handlers ==========
-
 /**
- * Setup foreground and background event listeners for Notifee
- * Call this once when the app initializes
+ * Sets up foreground and background event listeners for Notifee.
+ * Returns an unsubscribe function for the foreground listener.
  */
-export const setupNotificationHandlers = (onAlarmTriggered: (taskId: string) => void) => {
-  if (isExpoGo) return () => {};
+export const setupNotificationHandlers = (
+  onAlarmTriggered: (taskId: string) => void
+): (() => void) => {
+  if (!notificationsSupported) return () => {};
+
   const n = getNotifeeModule();
   if (!n) return () => {};
 
+  const triggeredEventTypes = new Set<number>([
+    n.EventType?.DELIVERED ?? 3,
+    n.EventType?.PRESS ?? 1,
+    n.EventType?.ACTION_PRESS ?? 2,
+  ]);
+
+  const handleEvent = (event: Event): void => {
+    const taskId = event.detail.notification?.data?.taskId as
+      | string
+      | undefined;
+
+    if (!taskId) return;
+
+    if (triggeredEventTypes.has(event.type)) {
+      onAlarmTriggered(taskId);
+    }
+  };
+
   try {
-    // Foreground events (when app is open)
-    const unsubscribeForeground = n.notifee.onForegroundEvent((event: Event) => {
-      const { type, detail } = event;
-      const taskId = detail.notification?.data?.taskId as string | undefined;
+    const unsubscribeForeground = n.notifee.onForegroundEvent(handleEvent);
 
-      if (!taskId) return;
-
-      // When notification is displayed or pressed
-      if (
-        type === n.EventType.DELIVERED ||
-        type === n.EventType.PRESS ||
-        type === n.EventType.ACTION_PRESS
-      ) {
-        onAlarmTriggered(taskId);
-      }
-    });
-
-    // Background events (when app is in background/closed)
-    n.notifee.onBackgroundEvent(async (event: Event) => {
-      const { type, detail } = event;
-      const taskId = detail.notification?.data?.taskId as string | undefined;
-
-      if (!taskId) return;
-
-      if (
-        type === n.EventType.DELIVERED ||
-        type === n.EventType.PRESS ||
-        type === n.EventType.ACTION_PRESS
-      ) {
-        onAlarmTriggered(taskId);
-      }
-    });
+    if (!isBackgroundHandlerRegistered) {
+      n.notifee.onBackgroundEvent(async (event: Event) => {
+        handleEvent(event);
+      });
+      isBackgroundHandlerRegistered = true;
+    }
 
     return unsubscribeForeground;
   } catch (error) {
