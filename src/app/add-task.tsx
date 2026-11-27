@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -6,14 +6,15 @@ import {
   TouchableOpacity,
   StyleSheet,
   ScrollView,
-  Alert,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import type { DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import { router, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 
-import { saveTask, getAllTasks, Task } from '../storage/taskStorage';
+import { saveTask, getAllTasks } from '../storage/taskStorage';
 import { notificationsSupported } from '../notifications/notificationHelper';
 import { darkAlert } from '@/components/DarkAlert';
 
@@ -28,7 +29,13 @@ type Category =
 type Priority = 'high' | 'medium' | 'low';
 type RepeatType = 'once' | 'daily';
 
-const categories: { id: Category; label: string; icon: keyof typeof Ionicons.glyphMap }[] = [
+const DEFAULT_LEAD_TIME_MS = 15 * 60 * 1000;
+
+const CATEGORIES: {
+  id: Category;
+  label: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}[] = [
   { id: 'personal', label: 'Personal', icon: 'person-outline' },
   { id: 'work', label: 'Work', icon: 'briefcase-outline' },
   { id: 'health', label: 'Health', icon: 'fitness-outline' },
@@ -37,7 +44,7 @@ const categories: { id: Category; label: string; icon: keyof typeof Ionicons.gly
   { id: 'future', label: 'Future', icon: 'telescope-outline' },
 ];
 
-const priorities: {
+const PRIORITIES: {
   id: Priority;
   label: string;
   dot: string;
@@ -47,52 +54,83 @@ const priorities: {
   { id: 'low', label: 'Low', dot: '#22C55E' },
 ];
 
-const repeatOptions: { id: RepeatType; label: string }[] = [
+const REPEAT_OPTIONS: { id: RepeatType; label: string }[] = [
   { id: 'once', label: 'Once' },
   { id: 'daily', label: 'Daily' },
 ];
 
 export default function AddTaskScreen() {
   const { taskId } = useLocalSearchParams<{ taskId?: string }>();
-  const isEditing = !!taskId;
+  const isEditing = Boolean(taskId);
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [category, setCategory] = useState<Category>('personal');
   const [priority, setPriority] = useState<Priority>('medium');
   const [repeatType, setRepeatType] = useState<RepeatType>('once');
-  const [reminderTime, setReminderTime] = useState(new Date());
+  const [reminderTime, setReminderTime] = useState<Date>(
+    () => new Date(Date.now() + DEFAULT_LEAD_TIME_MS)
+  );
+  const [initialReminderIso, setInitialReminderIso] = useState<string | null>(
+    null
+  );
 
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const minDate = useMemo(() => new Date(), []);
+
   useEffect(() => {
     if (!taskId) return;
+    let cancelled = false;
+
     const loadTask = async () => {
-      const all = await getAllTasks();
-      const existing = all.find(t => t.id === taskId);
-      if (existing) {
+      try {
+        const all = await getAllTasks();
+        const existing = all.find(t => t.id === taskId);
+        if (!existing || cancelled) return;
+
+        const parsedDate = new Date(existing.reminderTime);
+        const validDate = Number.isNaN(parsedDate.getTime())
+          ? new Date(Date.now() + DEFAULT_LEAD_TIME_MS)
+          : parsedDate;
+
         setTitle(existing.title);
         setDescription(existing.description || '');
         setCategory(existing.category);
         setPriority(existing.priority);
         setRepeatType(existing.repeatType);
-        setReminderTime(new Date(existing.reminderTime));
+        setReminderTime(validDate);
+        setInitialReminderIso(validDate.toISOString());
+      } catch (error) {
+        console.error('Failed to load task:', error);
       }
     };
+
     void loadTask();
+    return () => {
+      cancelled = true;
+    };
   }, [taskId]);
 
   const handleSave = async () => {
     if (saving) return;
 
-    if (!title.trim()) {
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
       darkAlert('Missing title', 'Please enter a task title.');
       return;
     }
 
-    if (repeatType === 'once' && reminderTime.getTime() <= Date.now()) {
+    const currentIso = reminderTime.toISOString();
+    const reminderChanged = !isEditing || currentIso !== initialReminderIso;
+
+    if (
+      repeatType === 'once' &&
+      reminderChanged &&
+      reminderTime.getTime() <= Date.now()
+    ) {
       darkAlert(
         'Invalid reminder time',
         'For a one-time task, please choose a future date and time.'
@@ -103,17 +141,17 @@ export default function AddTaskScreen() {
     setSaving(true);
 
     try {
-      const task = await saveTask({
+      const saved = await saveTask({
         ...(taskId ? { id: taskId } : {}),
-        title: title.trim(),
+        title: trimmedTitle,
         description: description.trim(),
         category,
         priority,
         repeatType,
-        reminderTime: reminderTime.toISOString(),
+        reminderTime: currentIso,
       });
 
-      if (!task) {
+      if (!saved) {
         darkAlert('Error', 'Task could not be saved.');
         setSaving(false);
         return;
@@ -134,13 +172,15 @@ export default function AddTaskScreen() {
     setShowDatePicker(false);
     if (event.type !== 'set' || !selectedDate) return;
 
-    const newDate = new Date(reminderTime);
-    newDate.setFullYear(
-      selectedDate.getFullYear(),
-      selectedDate.getMonth(),
-      selectedDate.getDate()
-    );
-    setReminderTime(newDate);
+    setReminderTime(prev => {
+      const next = new Date(prev);
+      next.setFullYear(
+        selectedDate.getFullYear(),
+        selectedDate.getMonth(),
+        selectedDate.getDate()
+      );
+      return next;
+    });
   };
 
   const handleTimeChange = (
@@ -150,224 +190,267 @@ export default function AddTaskScreen() {
     setShowTimePicker(false);
     if (event.type !== 'set' || !selectedTime) return;
 
-    const newDate = new Date(reminderTime);
-    newDate.setHours(
-      selectedTime.getHours(),
-      selectedTime.getMinutes(),
-      0,
-      0
-    );
-    setReminderTime(newDate);
+    setReminderTime(prev => {
+      const next = new Date(prev);
+      next.setHours(
+        selectedTime.getHours(),
+        selectedTime.getMinutes(),
+        0,
+        0
+      );
+      return next;
+    });
   };
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.content}
-      keyboardShouldPersistTaps="handled"
+    <KeyboardAvoidingView
+      style={styles.flex}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      {/* Title input card */}
-      <View style={styles.card}>
-        <Text style={styles.label}>Task Title</Text>
-        <TextInput
-          style={styles.input}
-          placeholder="What do you need to do?"
-          placeholderTextColor="#64748B"
-          value={title}
-          onChangeText={setTitle}
-          maxLength={80}
-        />
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+      >
+        {/* Title & Description */}
+        <View style={styles.card}>
+          <Text style={styles.label}>Task Title</Text>
+          <TextInput
+            style={styles.input}
+            placeholder="What do you need to do?"
+            placeholderTextColor="#64748B"
+            value={title}
+            onChangeText={setTitle}
+            maxLength={80}
+            returnKeyType="next"
+          />
 
-        <Text style={[styles.label, { marginTop: 16 }]}>Description (optional)</Text>
-        <TextInput
-          style={[styles.input, styles.textArea]}
-          placeholder="Add details, links, or notes..."
-          placeholderTextColor="#64748B"
-          value={description}
-          onChangeText={setDescription}
-          multiline
-          numberOfLines={3}
-        />
-      </View>
+          <Text style={[styles.label, styles.descriptionLabel]}>
+            Description (optional)
+          </Text>
+          <TextInput
+            style={[styles.input, styles.textArea]}
+            placeholder="Add details, links, or notes..."
+            placeholderTextColor="#64748B"
+            value={description}
+            onChangeText={setDescription}
+            maxLength={500}
+            multiline
+            numberOfLines={3}
+          />
+        </View>
 
-      {/* Priority card */}
-      <View style={styles.card}>
-        <Text style={styles.label}>Priority</Text>
-        <View style={styles.priorityRow}>
-          {priorities.map(p => {
-            const isSelected = priority === p.id;
-            return (
-              <TouchableOpacity
-                key={p.id}
-                style={[
-                  styles.priorityBtn,
-                  isSelected && {
-                    borderColor: p.dot,
-                    backgroundColor: 'rgba(255,255,255,0.06)',
-                  },
-                ]}
-                onPress={() => setPriority(p.id)}
-              >
-                <View style={[styles.priorityDot, { backgroundColor: p.dot }]} />
-                <Text
+        {/* Priority */}
+        <View style={styles.card}>
+          <Text style={styles.label}>Priority</Text>
+          <View style={styles.priorityRow}>
+            {PRIORITIES.map(p => {
+              const isSelected = priority === p.id;
+              return (
+                <TouchableOpacity
+                  key={p.id}
                   style={[
-                    styles.priorityBtnText,
-                    { color: isSelected ? '#FFFFFF' : '#8E95A5' },
+                    styles.priorityBtn,
+                    isSelected && {
+                      borderColor: p.dot,
+                      backgroundColor: 'rgba(255,255,255,0.06)',
+                    },
                   ]}
+                  onPress={() => setPriority(p.id)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
                 >
-                  {p.label}
+                  <View
+                    style={[styles.priorityDot, { backgroundColor: p.dot }]}
+                  />
+                  <Text
+                    style={[
+                      styles.priorityBtnText,
+                      { color: isSelected ? '#FFFFFF' : '#8E95A5' },
+                    ]}
+                  >
+                    {p.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </View>
+
+        {/* Schedule & Reminder */}
+        <View style={styles.card}>
+          <Text style={styles.label}>Schedule & Reminder</Text>
+
+          <View style={styles.segmentedControl}>
+            {REPEAT_OPTIONS.map(option => {
+              const isSelected = repeatType === option.id;
+              return (
+                <TouchableOpacity
+                  key={option.id}
+                  style={[
+                    styles.segmentButton,
+                    isSelected && styles.selectedSegmentButton,
+                  ]}
+                  onPress={() => setRepeatType(option.id)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
+                >
+                  <Text
+                    style={[
+                      styles.segmentText,
+                      isSelected && styles.selectedSegmentText,
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          <View style={styles.dateTimeRow}>
+            {repeatType === 'once' && (
+              <TouchableOpacity
+                style={styles.pickerBtn}
+                onPress={() => setShowDatePicker(true)}
+                accessibilityRole="button"
+              >
+                <Ionicons
+                  name="calendar-outline"
+                  size={16}
+                  color="#3B82F6"
+                  style={styles.pickerIcon}
+                />
+                <Text style={styles.pickerBtnText}>
+                  {reminderTime.toLocaleDateString(undefined, {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                  })}
                 </Text>
               </TouchableOpacity>
-            );
-          })}
-        </View>
-      </View>
+            )}
 
-      {/* Date & Time card */}
-      <View style={styles.card}>
-        <Text style={styles.label}>Schedule & Reminder</Text>
-        
-        {/* Repeat selector */}
-        <View style={styles.segmentedControl}>
-          {repeatOptions.map(option => (
-            <TouchableOpacity
-              key={option.id}
-              style={[
-                styles.segmentButton,
-                repeatType === option.id && styles.selectedSegmentButton,
-              ]}
-              onPress={() => setRepeatType(option.id)}
-            >
-              <Text
-                style={[
-                  styles.segmentText,
-                  repeatType === option.id && styles.selectedSegmentText,
-                ]}
-              >
-                {option.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <View style={styles.dateTimeRow}>
-          {repeatType === 'once' && (
             <TouchableOpacity
               style={styles.pickerBtn}
-              onPress={() => setShowDatePicker(true)}
+              onPress={() => setShowTimePicker(true)}
+              accessibilityRole="button"
             >
-              <Ionicons name="calendar-outline" size={16} color="#3B82F6" style={{ marginRight: 8 }} />
+              <Ionicons
+                name="time-outline"
+                size={16}
+                color="#3B82F6"
+                style={styles.pickerIcon}
+              />
               <Text style={styles.pickerBtnText}>
-                {reminderTime.toLocaleDateString(undefined, {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
+                {reminderTime.toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
                 })}
               </Text>
             </TouchableOpacity>
-          )}
+          </View>
 
-          <TouchableOpacity
-            style={styles.pickerBtn}
-            onPress={() => setShowTimePicker(true)}
-          >
-            <Ionicons name="time-outline" size={16} color="#3B82F6" style={{ marginRight: 8 }} />
-            <Text style={styles.pickerBtnText}>
-              {reminderTime.toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
+          {!notificationsSupported && (
+            <Text style={styles.notice}>
+              Note: Alarms only fire in installed builds, not in Expo Go.
             </Text>
-          </TouchableOpacity>
+          )}
         </View>
 
-        {!notificationsSupported && (
-          <Text style={styles.notice}>
-            Note: Alarms only fire in installed builds, not in Expo Go.
-          </Text>
-        )}
-      </View>
-
-      {/* Category card */}
-      <View style={styles.card}>
-        <Text style={styles.label}>Category</Text>
-        <View style={styles.categoryGrid}>
-          {categories.map(cat => {
-            const isSelected = category === cat.id;
-            return (
-              <TouchableOpacity
-                key={cat.id}
-                style={[
-                  styles.categoryChip,
-                  isSelected && styles.categoryChipSelected,
-                ]}
-                onPress={() => setCategory(cat.id)}
-              >
-                <Ionicons
-                  name={cat.icon}
-                  size={15}
-                  color={isSelected ? '#3B82F6' : '#8E95A5'}
-                  style={{ marginRight: 6 }}
-                />
-                <Text
+        {/* Category */}
+        <View style={styles.card}>
+          <Text style={styles.label}>Category</Text>
+          <View style={styles.categoryGrid}>
+            {CATEGORIES.map(cat => {
+              const isSelected = category === cat.id;
+              return (
+                <TouchableOpacity
+                  key={cat.id}
                   style={[
-                    styles.categoryChipText,
-                    isSelected && styles.categoryChipTextSelected,
+                    styles.categoryChip,
+                    isSelected && styles.categoryChipSelected,
                   ]}
+                  onPress={() => setCategory(cat.id)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
                 >
-                  {cat.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
+                  <Ionicons
+                    name={cat.icon}
+                    size={15}
+                    color={isSelected ? '#3B82F6' : '#8E95A5'}
+                    style={styles.categoryIcon}
+                  />
+                  <Text
+                    style={[
+                      styles.categoryChipText,
+                      isSelected && styles.categoryChipTextSelected,
+                    ]}
+                  >
+                    {cat.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         </View>
-      </View>
 
-      {/* Date Pickers */}
-      {showDatePicker && (
-        <DateTimePicker
-          value={reminderTime}
-          mode="date"
-          display="default"
-          minimumDate={new Date()}
-          onChange={handleDateChange}
-        />
-      )}
+        {/* Native Date & Time Pickers */}
+        {showDatePicker && (
+          <DateTimePicker
+            value={reminderTime}
+            mode="date"
+            display="default"
+            minimumDate={minDate}
+            onChange={handleDateChange}
+          />
+        )}
 
-      {showTimePicker && (
-        <DateTimePicker
-          value={reminderTime}
-          mode="time"
-          display="default"
-          onChange={handleTimeChange}
-        />
-      )}
+        {showTimePicker && (
+          <DateTimePicker
+            value={reminderTime}
+            mode="time"
+            display="default"
+            onChange={handleTimeChange}
+          />
+        )}
 
-      {/* Action Buttons */}
-      <TouchableOpacity
-        style={[styles.saveButton, saving && styles.disabledButton]}
-        onPress={handleSave}
-        disabled={saving}
-        activeOpacity={0.85}
-      >
-        <Ionicons name="checkmark-circle" size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
-        <Text style={styles.saveButtonText}>
-          {saving ? 'Saving...' : isEditing ? 'Update Task' : 'Create Task'}
-        </Text>
-      </TouchableOpacity>
+        {/* Actions */}
+        <TouchableOpacity
+          style={[styles.saveButton, saving && styles.disabledButton]}
+          onPress={handleSave}
+          disabled={saving}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+        >
+          <Ionicons
+            name="checkmark-circle"
+            size={20}
+            color="#FFFFFF"
+            style={styles.saveIcon}
+          />
+          <Text style={styles.saveButtonText}>
+            {saving ? 'Saving...' : isEditing ? 'Update Task' : 'Create Task'}
+          </Text>
+        </TouchableOpacity>
 
-      <TouchableOpacity
-        style={styles.cancelButton}
-        onPress={() => router.back()}
-        disabled={saving}
-      >
-        <Text style={styles.cancelButtonText}>Cancel</Text>
-      </TouchableOpacity>
-    </ScrollView>
+        <TouchableOpacity
+          style={styles.cancelButton}
+          onPress={() => router.back()}
+          disabled={saving}
+          accessibilityRole="button"
+        >
+          <Text style={styles.cancelButtonText}>Cancel</Text>
+        </TouchableOpacity>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
   container: {
     flex: 1,
     backgroundColor: '#000000',
@@ -391,6 +474,9 @@ const styles = StyleSheet.create({
     marginBottom: 10,
     textTransform: 'uppercase',
     letterSpacing: 0.5,
+  },
+  descriptionLabel: {
+    marginTop: 16,
   },
   input: {
     backgroundColor: '#161922',
@@ -471,6 +557,9 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     paddingHorizontal: 12,
   },
+  pickerIcon: {
+    marginRight: 8,
+  },
   pickerBtnText: {
     color: '#FFFFFF',
     fontSize: 14,
@@ -501,6 +590,9 @@ const styles = StyleSheet.create({
     borderColor: '#3B82F6',
     backgroundColor: 'rgba(59, 130, 246, 0.12)',
   },
+  categoryIcon: {
+    marginRight: 6,
+  },
   categoryChipText: {
     color: '#8E95A5',
     fontSize: 13,
@@ -524,6 +616,9 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.3,
     shadowRadius: 8,
     elevation: 4,
+  },
+  saveIcon: {
+    marginRight: 8,
   },
   disabledButton: {
     opacity: 0.6,
