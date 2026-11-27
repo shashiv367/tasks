@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 
 /**
- * This script is used to reset the project to a blank state.
- * It deletes or moves the /src and /scripts directories to /example based on user input and creates a new /src/app directory with an index.tsx and _layout.tsx file.
- * You can remove the `reset-project` script from package.json and safely delete this file after running it.
+ * Resets the project to a blank Expo Router /src/app structure.
+ * Optionally moves existing /src and /scripts directories into /example.
+ * Safe to remove from package.json after running.
  */
 
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 
-const root = process.cwd();
-const oldDirs = ["src", "scripts"];
-const exampleDir = "example";
-const newAppDir = "src/app";
-const exampleDirPath = path.join(root, exampleDir);
+const ROOT = process.cwd();
+const OLD_DIRS = ["src", "scripts"];
+const EXAMPLE_DIR = "example";
+const NEW_APP_DIR = path.join("src", "app");
 
-const indexContent = `import { Text, View, StyleSheet } from "react-native";
+const INDEX_CONTENT = `import { Text, View, StyleSheet } from "react-native";
 
 export default function Index() {
   return (
@@ -35,80 +34,132 @@ const styles = StyleSheet.create({
 });
 `;
 
-const layoutContent = `import { Stack } from "expo-router";
+const LAYOUT_CONTENT = `import { Stack } from "expo-router";
 
 export default function RootLayout() {
   return <Stack />;
 }
 `;
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-});
-
-const moveDirectories = async (userInput) => {
+async function pathExists(targetPath) {
   try {
-    if (userInput === "y") {
-      // Create the app-example directory
-      await fs.promises.mkdir(exampleDirPath, { recursive: true });
-      console.log(`📁 /${exampleDir} directory created.`);
-    }
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    // Move old directories to new app-example directory or delete them
-    for (const dir of oldDirs) {
-      const oldDirPath = path.join(root, dir);
-      if (fs.existsSync(oldDirPath)) {
-        if (userInput === "y") {
-          const newDirPath = path.join(root, exampleDir, dir);
-          await fs.promises.rename(oldDirPath, newDirPath);
-          console.log(`➡️ /${dir} moved to /${exampleDir}/${dir}.`);
-        } else {
-          await fs.promises.rm(oldDirPath, { recursive: true, force: true });
-          console.log(`❌ /${dir} deleted.`);
-        }
-      } else {
-        console.log(`➡️ /${dir} does not exist, skipping.`);
+async function moveOrReplaceDir(sourcePath, destPath) {
+  // Prevent collisions if an earlier reset already created destPath
+  if (await pathExists(destPath)) {
+    await fs.promises.rm(destPath, { recursive: true, force: true });
+  }
+  await fs.promises.rename(sourcePath, destPath);
+}
+
+function askYesNo(question) {
+  return new Promise((resolve, reject) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+
+    let settled = false;
+    const finish = (fn, value) => {
+      if (!settled) {
+        settled = true;
+        rl.close();
+        fn(value);
       }
-    }
+    };
 
-    // Create new /src/app directory
-    const newAppDirPath = path.join(root, newAppDir);
-    await fs.promises.mkdir(newAppDirPath, { recursive: true });
-    console.log("\n📁 New /src/app directory created.");
+    rl.on("SIGINT", () => {
+      console.log("\n⚠️  Reset cancelled.");
+      finish(reject, new Error("Operation cancelled by user"));
+    });
 
-    // Create index.tsx
-    const indexPath = path.join(newAppDirPath, "index.tsx");
-    await fs.promises.writeFile(indexPath, indexContent);
-    console.log("📄 src/app/index.tsx created.");
+    rl.question(question, (answer) => {
+      const normalized = answer.trim().toLowerCase();
+      if (normalized === "" || normalized === "y" || normalized === "yes") {
+        finish(resolve, "y");
+      } else if (normalized === "n" || normalized === "no") {
+        finish(resolve, "n");
+      } else {
+        finish(reject, new Error("Invalid input. Please enter 'Y' or 'N'."));
+      }
+    });
+  });
+}
 
-    // Create _layout.tsx
-    const layoutPath = path.join(newAppDirPath, "_layout.tsx");
-    await fs.promises.writeFile(layoutPath, layoutContent);
-    console.log("📄 src/app/_layout.tsx created.");
-
-    console.log("\n✅ Project reset complete. Next steps:");
-    console.log(
-      `1. Run \`npx expo start\` to start a development server.\n2. Edit src/app/index.tsx to edit the main screen.\n3. Put all your application code in /src, only screens and layout files should be in /src/app.${
-        userInput === "y"
-          ? `\n4. Delete the /${exampleDir} directory when you're done referencing it.`
-          : ""
-      }`
+async function resetProject() {
+  const packageJsonPath = path.join(ROOT, "package.json");
+  if (!(await pathExists(packageJsonPath))) {
+    throw new Error(
+      `No package.json found in ${ROOT}. Run this script from your project root.`
     );
-  } catch (error) {
-    console.error(`❌ Error during script execution: ${error.message}`);
   }
-};
 
-rl.question(
-  "Do you want to move existing files to /example instead of deleting them? (Y/n): ",
-  (answer) => {
-    const userInput = answer.trim().toLowerCase() || "y";
-    if (userInput === "y" || userInput === "n") {
-      moveDirectories(userInput).finally(() => rl.close());
+  const shouldBackup =
+    (await askYesNo(
+      "Do you want to move existing files to /example instead of deleting them? (Y/n): "
+    )) === "y";
+
+  const exampleDirPath = path.join(ROOT, EXAMPLE_DIR);
+
+  if (shouldBackup) {
+    await fs.promises.mkdir(exampleDirPath, { recursive: true });
+    console.log(`📁 /${EXAMPLE_DIR} directory ready.`);
+  }
+
+  for (const dir of OLD_DIRS) {
+    const oldDirPath = path.join(ROOT, dir);
+    if (await pathExists(oldDirPath)) {
+      if (shouldBackup) {
+        const destDirPath = path.join(exampleDirPath, dir);
+        await moveOrReplaceDir(oldDirPath, destDirPath);
+        console.log(`➡️  /${dir} moved to /${EXAMPLE_DIR}/${dir}.`);
+      } else {
+        await fs.promises.rm(oldDirPath, { recursive: true, force: true });
+        console.log(`❌ /${dir} deleted.`);
+      }
     } else {
-      console.log("❌ Invalid input. Please enter 'Y' or 'N'.");
-      rl.close();
+      console.log(`⏭️  /${dir} does not exist, skipping.`);
     }
   }
-);
+
+  const newAppDirPath = path.join(ROOT, NEW_APP_DIR);
+  await fs.promises.mkdir(newAppDirPath, { recursive: true });
+  console.log("\n📁 New /src/app directory created.");
+
+  await fs.promises.writeFile(
+    path.join(newAppDirPath, "index.tsx"),
+    INDEX_CONTENT,
+    "utf8"
+  );
+  console.log("📄 src/app/index.tsx created.");
+
+  await fs.promises.writeFile(
+    path.join(newAppDirPath, "_layout.tsx"),
+    LAYOUT_CONTENT,
+    "utf8"
+  );
+  console.log("📄 src/app/_layout.tsx created.");
+
+  console.log("\n✅ Project reset complete. Next steps:");
+  console.log("1. Run `npx expo start` to start a development server.");
+  console.log("2. Edit src/app/index.tsx to edit the main screen.");
+  console.log(
+    "3. Put application code in /src; keep only screens and layout files in /src/app."
+  );
+  if (shouldBackup) {
+    console.log(
+      `4. Delete /${EXAMPLE_DIR} once you no longer need the reference files.`
+    );
+  }
+}
+
+resetProject().catch((error) => {
+  console.error(`❌ ${error.message}`);
+  process.exitCode = 1;
+});
