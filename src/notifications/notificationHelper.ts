@@ -19,7 +19,9 @@ export const notificationsSupported = !isExpoGo;
 const CHANNEL_ID = 'task-alarms-v1';
 const AUTHORIZED_STATUS = 1;
 const ENABLED_SETTING = 1;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
+let cachedNotifee: NotifeeBundle | null | undefined;
 let isBackgroundHandlerRegistered = false;
 
 interface NotifeeBundle {
@@ -32,13 +34,14 @@ interface NotifeeBundle {
   EventType: typeof import('@notifee/react-native').EventType;
 }
 
-// Safe dynamic accessor for Notifee to prevent native crashes in Expo Go
+// Memoized safe accessor for Notifee to avoid repeated native bridge lookups
 const getNotifeeModule = (): NotifeeBundle | null => {
-  if (isExpoGo) return null;
+  if (!notificationsSupported) return null;
+  if (cachedNotifee !== undefined) return cachedNotifee;
 
   try {
     const mod = require('@notifee/react-native');
-    return {
+    cachedNotifee = {
       notifee: mod.default || mod,
       AndroidImportance: mod.AndroidImportance,
       AndroidVisibility: mod.AndroidVisibility,
@@ -48,12 +51,14 @@ const getNotifeeModule = (): NotifeeBundle | null => {
       EventType: mod.EventType,
     };
   } catch {
-    return null;
+    cachedNotifee = null;
   }
+
+  return cachedNotifee;
 };
 
 export const ensureNotifeeChannel = async (): Promise<void> => {
-  if (!notificationsSupported || Platform.OS !== 'android') return;
+  if (Platform.OS !== 'android') return;
 
   const n = getNotifeeModule();
   if (!n) return;
@@ -76,13 +81,14 @@ export const ensureNotifeeChannel = async (): Promise<void> => {
 };
 
 export const requestFullScreenIntentPermission = async (): Promise<void> => {
-  if (!notificationsSupported || Platform.OS !== 'android') return;
+  if (Platform.OS !== 'android') return;
 
   const n = getNotifeeModule();
   if (!n) return;
 
   try {
-    const settings: NotificationSettings = await n.notifee.getNotificationSettings();
+    const settings: NotificationSettings =
+      await n.notifee.getNotificationSettings();
     if (settings.authorizationStatus !== AUTHORIZED_STATUS) return;
 
     if (Platform.Version >= 34) {
@@ -96,11 +102,12 @@ export const requestFullScreenIntentPermission = async (): Promise<void> => {
           { text: 'Not now', style: 'cancel' },
           {
             text: 'Open Settings',
-            onPress: () =>
-              Linking.sendIntent(
+            onPress: () => {
+              void Linking.sendIntent(
                 'android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT',
                 [{ key: 'android.provider.extra.APP_PACKAGE', value: packageName }]
-              ),
+              );
+            },
           },
         ]
       );
@@ -113,13 +120,12 @@ export const requestFullScreenIntentPermission = async (): Promise<void> => {
 export const requestPermission = async (
   showSettingsDialog = false
 ): Promise<boolean> => {
-  if (!notificationsSupported) return false;
-
   const n = getNotifeeModule();
   if (!n) return false;
 
   try {
-    const settings: NotificationSettings = await n.notifee.getNotificationSettings();
+    const settings: NotificationSettings =
+      await n.notifee.getNotificationSettings();
     let status = settings.authorizationStatus;
 
     if (status !== AUTHORIZED_STATUS) {
@@ -142,7 +148,7 @@ export const requestPermission = async (
             text: 'Open Settings',
             onPress: () => {
               if (Platform.OS === 'android') {
-                Linking.openSettings();
+                void Linking.openSettings();
               }
             },
           },
@@ -157,13 +163,12 @@ export const requestPermission = async (
 };
 
 export const checkPermissions = async (): Promise<boolean> => {
-  if (!notificationsSupported) return false;
-
   const n = getNotifeeModule();
   if (!n) return false;
 
   try {
-    const settings: NotificationSettings = await n.notifee.getNotificationSettings();
+    const settings: NotificationSettings =
+      await n.notifee.getNotificationSettings();
     return settings.authorizationStatus === AUTHORIZED_STATUS;
   } catch {
     return false;
@@ -171,7 +176,7 @@ export const checkPermissions = async (): Promise<boolean> => {
 };
 
 export const checkAndRequestExactAlarmPermission = async (): Promise<boolean> => {
-  if (!notificationsSupported || Platform.OS !== 'android') return false;
+  if (Platform.OS !== 'android') return false;
 
   const n = getNotifeeModule();
   if (!n) return false;
@@ -189,8 +194,8 @@ export const checkAndRequestExactAlarmPermission = async (): Promise<boolean> =>
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Open Settings',
-          onPress: async () => {
-            await n.notifee.openAlarmPermissionSettings();
+          onPress: () => {
+            void n.notifee.openAlarmPermissionSettings();
           },
         },
       ]
@@ -202,26 +207,41 @@ export const checkAndRequestExactAlarmPermission = async (): Promise<boolean> =>
   return false;
 };
 
-export const scheduleTaskAlarm = async (task: Task): Promise<string | null> => {
-  if (!notificationsSupported) return null;
+const resolveNextTriggerTime = (
+  reminderTime: Task['reminderTime'],
+  repeatType: Task['repeatType']
+): number | null => {
+  const parsed = new Date(reminderTime).getTime();
+  if (Number.isNaN(parsed)) return null;
 
+  const now = Date.now();
+  if (parsed > now) return parsed;
+
+  if (repeatType === 'daily') {
+    const elapsedDays = Math.floor((now - parsed) / DAY_MS) + 1;
+    return parsed + elapsedDays * DAY_MS;
+  }
+
+  return null;
+};
+
+export const scheduleTaskAlarm = async (task: Task): Promise<string | null> => {
   const n = getNotifeeModule();
   if (!n) return null;
 
   try {
+    const triggerTime = resolveNextTriggerTime(
+      task.reminderTime,
+      task.repeatType
+    );
+    if (triggerTime === null) return null;
+
     const hasNotificationPermission = await requestPermission();
     if (!hasNotificationPermission) return null;
 
     if (Platform.OS === 'android') {
       const hasAlarmPermission = await checkAndRequestExactAlarmPermission();
       if (!hasAlarmPermission) return null;
-    }
-
-    const triggerTime = new Date(task.reminderTime).getTime();
-    if (Number.isNaN(triggerTime)) return null;
-
-    if (task.repeatType === 'once' && triggerTime <= Date.now()) {
-      return null;
     }
 
     const trigger: TimestampTrigger = {
@@ -275,7 +295,7 @@ export const scheduleTaskAlarm = async (task: Task): Promise<string | null> => {
 export const cancelTaskAlarm = async (
   notificationId?: string | null
 ): Promise<void> => {
-  if (!notificationsSupported || !notificationId) return;
+  if (!notificationId) return;
 
   const n = getNotifeeModule();
   if (!n) return;
@@ -294,8 +314,6 @@ export const cancelTaskAlarm = async (
 export const setupNotificationHandlers = (
   onAlarmTriggered: (taskId: string) => void
 ): (() => void) => {
-  if (!notificationsSupported) return () => {};
-
   const n = getNotifeeModule();
   if (!n) return () => {};
 
