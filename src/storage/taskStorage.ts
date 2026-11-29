@@ -4,14 +4,25 @@ import { scheduleTaskAlarm, cancelTaskAlarm } from '../notifications/notificatio
 const TASKS_KEY = 'tasks';
 const HISTORY_KEY = 'task_history';
 
+export type TaskCategory =
+  | 'health'
+  | 'work'
+  | 'shopping'
+  | 'personal'
+  | 'habits'
+  | 'future';
+
+export type TaskPriority = 'high' | 'medium' | 'low';
+export type RepeatType = 'once' | 'daily';
+
 export interface Task {
   id: string;
   title: string;
   description: string;
-  category: 'health' | 'work' | 'shopping' | 'personal' | 'habits' | 'future';
-  priority: 'high' | 'medium' | 'low';
+  category: TaskCategory;
+  priority: TaskPriority;
   reminderTime: string;
-  repeatType: 'once' | 'daily';
+  repeatType: RepeatType;
   isCompleted: boolean;
   lastCompletedDate: string | null;
   createdAt: string;
@@ -24,16 +35,44 @@ export interface HistoryItem {
   taskId: string;
   title: string;
   description: string;
-  category: Task['category'];
-  priority: Task['priority'];
+  category: TaskCategory;
+  priority: TaskPriority;
   completedAt: string;
 }
+
+export type SaveTaskInput = Omit<
+  Task,
+  | 'id'
+  | 'isCompleted'
+  | 'createdAt'
+  | 'completedAt'
+  | 'lastCompletedDate'
+  | 'notificationId'
+> & {
+  id?: string;
+  notificationId?: string | null;
+  isCompleted?: boolean;
+};
+
+// Serializes mutating operations to prevent read-modify-write race conditions.
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+const enqueueWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+  const next = writeQueue.then(fn, fn);
+  writeQueue = next.catch(() => undefined);
+  return next;
+};
 
 export const toLocalDateString = (date: Date): string => {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+};
+
+const toSafeLocalDateString = (isoOrDateStr: string): string | null => {
+  const parsed = new Date(isoOrDateStr);
+  return Number.isNaN(parsed.getTime()) ? null : toLocalDateString(parsed);
 };
 
 const parseJson = <T>(value: string | null, fallback: T): T => {
@@ -47,14 +86,20 @@ const parseJson = <T>(value: string | null, fallback: T): T => {
   }
 };
 
+const sortHistoryDesc = (items: HistoryItem[]): HistoryItem[] =>
+  [...items].sort(
+    (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
+  );
+
+// Keeps the latest completion per task per local calendar day.
 const dedupeHistory = (items: HistoryItem[]): HistoryItem[] => {
+  const sorted = sortHistoryDesc(items);
   const seen = new Set<string>();
   const result: HistoryItem[] = [];
 
-  for (const item of items) {
-    const date = toLocalDateString(new Date(item.completedAt));
-    const key = `${item.taskId}-${date}`;
-
+  for (const item of sorted) {
+    const dateStr = toSafeLocalDateString(item.completedAt) ?? item.completedAt;
+    const key = `${item.taskId}:${dateStr}`;
     if (seen.has(key)) continue;
 
     seen.add(key);
@@ -66,210 +111,229 @@ const dedupeHistory = (items: HistoryItem[]): HistoryItem[] => {
 
 export const getAllTasks = async (): Promise<Task[]> => {
   try {
-    const tasks = await AsyncStorage.getItem(TASKS_KEY);
-    return parseJson<Task[]>(tasks, []);
+    const raw = await AsyncStorage.getItem(TASKS_KEY);
+    return parseJson<Task[]>(raw, []);
   } catch (error) {
     console.error('Error getting tasks:', error);
     return [];
   }
 };
 
-const saveAllTasks = async (tasks: Task[]): Promise<void> => {
+const writeAllTasks = async (tasks: Task[]): Promise<void> => {
   await AsyncStorage.setItem(TASKS_KEY, JSON.stringify(tasks));
 };
 
 const readHistory = async (): Promise<HistoryItem[]> => {
-  const history = await AsyncStorage.getItem(HISTORY_KEY);
-  return parseJson<HistoryItem[]>(history, []);
+  const raw = await AsyncStorage.getItem(HISTORY_KEY);
+  return parseJson<HistoryItem[]>(raw, []);
 };
 
-const saveHistory = async (history: HistoryItem[]): Promise<void> => {
-  await AsyncStorage.setItem(
-    HISTORY_KEY,
-    JSON.stringify(dedupeHistory(history))
-  );
+const writeHistory = async (history: HistoryItem[]): Promise<void> => {
+  await AsyncStorage.setItem(HISTORY_KEY, JSON.stringify(dedupeHistory(history)));
 };
 
-export const saveTask = async (
-  task: Omit<
-    Task,
-    | 'id'
-    | 'isCompleted'
-    | 'createdAt'
-    | 'completedAt'
-    | 'lastCompletedDate'
-    | 'notificationId'
-  > & { id?: string; notificationId?: string | null; isCompleted?: boolean }
-): Promise<Task | undefined> => {
-  try {
-    const existingTasks = await getAllTasks();
-    const isUpdate = !!task.id;
-    const existingTask = isUpdate ? existingTasks.find(t => t.id === task.id) : null;
-    
-    let newTask: Task;
-    
-    if (existingTask) {
-      newTask = {
-        ...existingTask,
-        title: task.title,
-        description: task.description || '',
-        category: task.category,
-        priority: task.priority,
-        reminderTime: task.reminderTime,
-        repeatType: task.repeatType,
-      };
-      
-      const timeChanged = existingTask.reminderTime !== newTask.reminderTime;
-      const repeatChanged = existingTask.repeatType !== newTask.repeatType;
-      
-      if ((timeChanged || repeatChanged) && existingTask.notificationId) {
-        await cancelTaskAlarm(existingTask.notificationId);
-        newTask.notificationId = null;
+const createTaskId = (): string =>
+  `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+export const saveTask = async (input: SaveTaskInput): Promise<Task | undefined> => {
+  return enqueueWrite(async () => {
+    try {
+      const existingTasks = await getAllTasks();
+      const existingTask = input.id
+        ? existingTasks.find(t => t.id === input.id)
+        : undefined;
+
+      let task: Task;
+
+      if (existingTask) {
+        const scheduleChanged =
+          existingTask.reminderTime !== input.reminderTime ||
+          existingTask.repeatType !== input.repeatType;
+
+        let notificationId =
+          input.notificationId !== undefined
+            ? input.notificationId
+            : existingTask.notificationId;
+
+        if (scheduleChanged && existingTask.notificationId) {
+          await cancelTaskAlarm(existingTask.notificationId);
+          notificationId = null;
+        }
+
+        task = {
+          ...existingTask,
+          title: input.title,
+          description: input.description ?? '',
+          category: input.category,
+          priority: input.priority,
+          reminderTime: input.reminderTime,
+          repeatType: input.repeatType,
+          isCompleted: input.isCompleted ?? existingTask.isCompleted,
+          notificationId,
+        };
+      } else {
+        const nowIso = new Date().toISOString();
+        task = {
+          id: createTaskId(),
+          title: input.title,
+          description: input.description ?? '',
+          category: input.category,
+          priority: input.priority,
+          reminderTime: input.reminderTime,
+          repeatType: input.repeatType,
+          isCompleted: input.isCompleted ?? false,
+          lastCompletedDate: null,
+          createdAt: nowIso,
+          completedAt: null,
+          notificationId: input.notificationId ?? null,
+        };
       }
-    } else {
-      newTask = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        title: task.title,
-        description: task.description || '',
-        category: task.category,
-        priority: task.priority,
-        reminderTime: task.reminderTime,
-        repeatType: task.repeatType,
-        isCompleted: false,
-        lastCompletedDate: null,
-        createdAt: new Date().toISOString(),
-        completedAt: null,
-        notificationId: null,
-      };
-    }
 
-    if (!newTask.notificationId && !newTask.isCompleted) {
-      const notificationId = await scheduleTaskAlarm(newTask);
-      if (notificationId) {
-        newTask.notificationId = notificationId;
+      if (!task.notificationId && !task.isCompleted) {
+        const scheduledId = await scheduleTaskAlarm(task);
+        if (scheduledId) {
+          task.notificationId = scheduledId;
+        }
       }
+
+      const nextTasks = existingTask
+        ? existingTasks.map(t => (t.id === task.id ? task : t))
+        : [...existingTasks, task];
+
+      await writeAllTasks(nextTasks);
+      return task;
+    } catch (error) {
+      console.error('Error saving task:', error);
+      return undefined;
     }
-
-    const updatedList = isUpdate 
-      ? existingTasks.map(t => (t.id === newTask.id ? newTask : t))
-      : [...existingTasks, newTask];
-
-    await saveAllTasks(updatedList);
-    return newTask;
-  } catch (error) {
-    console.error('Error saving task:', error);
-  }
+  });
 };
 
 export const setTaskNotificationId = async (
   taskId: string,
   notificationId: string | null
 ): Promise<void> => {
-  try {
-    const tasks = await getAllTasks();
-    const updatedTasks = tasks.map(task =>
-      task.id === taskId ? { ...task, notificationId } : task
-    );
-    await saveAllTasks(updatedTasks);
-  } catch (error) {
-    console.error('Error saving notification id:', error);
-  }
+  return enqueueWrite(async () => {
+    try {
+      const tasks = await getAllTasks();
+      let changed = false;
+
+      const nextTasks = tasks.map(task => {
+        if (task.id !== taskId || task.notificationId === notificationId) {
+          return task;
+        }
+        changed = true;
+        return { ...task, notificationId };
+      });
+
+      if (changed) {
+        await writeAllTasks(nextTasks);
+      }
+    } catch (error) {
+      console.error('Error saving notification id:', error);
+    }
+  });
 };
 
 export const completeTask = async (taskId: string): Promise<void> => {
-  try {
-    const tasks = await getAllTasks();
-    const task = tasks.find(item => item.id === taskId);
+  return enqueueWrite(async () => {
+    try {
+      const tasks = await getAllTasks();
+      const target = tasks.find(item => item.id === taskId);
+      if (!target) return;
 
-    if (!task) return;
-    if (task.repeatType !== 'daily' && task.isCompleted) return;
+      const isDaily = target.repeatType === 'daily';
+      const now = new Date();
+      const today = toLocalDateString(now);
+      const nowIso = now.toISOString();
 
-    const now = new Date();
-    const today = toLocalDateString(now);
+      if (!isDaily && target.isCompleted) return;
+      if (isDaily && target.lastCompletedDate === today) return;
 
-    if (task.repeatType === 'daily' && task.lastCompletedDate === today) {
-      return;
-    }
-
-    const history = await readHistory();
-    const alreadyLoggedToday = history.some(
-      item =>
-        item.taskId === taskId &&
-        toLocalDateString(new Date(item.completedAt)) === today
-    );
-
-    const updatedTasks = tasks.map(item => {
-      if (item.id !== taskId) return item;
-
-      if (item.repeatType === 'daily') {
-        return {
-          ...item,
-          lastCompletedDate: today,
-          isCompleted: false,
-          completedAt: null,
-        };
+      if (!isDaily && target.notificationId) {
+        await cancelTaskAlarm(target.notificationId);
       }
 
-      return {
-        ...item,
-        isCompleted: true,
-        completedAt: now.toISOString(),
-        notificationId: null, // we will cancel below
-      };
-    });
+      const nextTasks = tasks.map(item => {
+        if (item.id !== taskId) return item;
 
-    if (task.repeatType !== 'daily' && task.notificationId) {
-      await cancelTaskAlarm(task.notificationId);
+        if (isDaily) {
+          return {
+            ...item,
+            lastCompletedDate: today,
+            isCompleted: false,
+            completedAt: null,
+          };
+        }
+
+        return {
+          ...item,
+          isCompleted: true,
+          completedAt: nowIso,
+          notificationId: null,
+        };
+      });
+
+      await writeAllTasks(nextTasks);
+
+      const history = await readHistory();
+      const alreadyLoggedToday = history.some(
+        item =>
+          item.taskId === taskId &&
+          toSafeLocalDateString(item.completedAt) === today
+      );
+
+      if (!alreadyLoggedToday) {
+        const entry: HistoryItem = {
+          id: `${taskId}-${now.getTime()}`,
+          taskId,
+          title: target.title,
+          description: target.description,
+          category: target.category,
+          priority: target.priority,
+          completedAt: nowIso,
+        };
+        await writeHistory([entry, ...history]);
+      }
+    } catch (error) {
+      console.error('Error completing task:', error);
     }
-
-    await saveAllTasks(updatedTasks);
-
-    if (alreadyLoggedToday) return;
-
-    const historyItem: HistoryItem = {
-      id: `${taskId}-${now.getTime()}`,
-      taskId,
-      title: task.title,
-      description: task.description,
-      category: task.category,
-      priority: task.priority,
-      completedAt: now.toISOString(),
-    };
-
-    await saveHistory([historyItem, ...history]);
-  } catch (error) {
-    console.error('Error completing task:', error);
-  }
+  });
 };
 
 export const deleteTask = async (taskId: string): Promise<void> => {
-  try {
-    const tasks = await getAllTasks();
-    const taskToDelete = tasks.find(task => task.id === taskId);
-    
-    if (taskToDelete?.notificationId) {
-      await cancelTaskAlarm(taskToDelete.notificationId);
+  return enqueueWrite(async () => {
+    try {
+      const tasks = await getAllTasks();
+      const target = tasks.find(task => task.id === taskId);
+      if (!target) return;
+
+      if (target.notificationId) {
+        await cancelTaskAlarm(target.notificationId);
+      }
+
+      await writeAllTasks(tasks.filter(task => task.id !== taskId));
+    } catch (error) {
+      console.error('Error deleting task:', error);
     }
-    
-    await saveAllTasks(tasks.filter(task => task.id !== taskId));
-  } catch (error) {
-    console.error('Error deleting task:', error);
-  }
+  });
 };
 
 export const getTodayTasks = async (): Promise<Task[]> => {
   try {
-    const tasks = await getAllTasks();
-    const today = toLocalDateString(new Date());
+    const [tasks, today] = await Promise.all([
+      getAllTasks(),
+      Promise.resolve(toLocalDateString(new Date())),
+    ]);
 
     return tasks.filter(task => {
       if (task.repeatType === 'daily') {
         return task.lastCompletedDate !== today;
       }
-
       if (task.isCompleted) return false;
 
-      return toLocalDateString(new Date(task.reminderTime)) <= today;
+      const reminderDate = toSafeLocalDateString(task.reminderTime);
+      return reminderDate !== null && reminderDate <= today;
     });
   } catch (error) {
     console.error('Error getting today tasks:', error);
@@ -284,7 +348,9 @@ export const getUpcomingTasks = async (): Promise<Task[]> => {
 
     return tasks.filter(task => {
       if (task.isCompleted || task.repeatType === 'daily') return false;
-      return toLocalDateString(new Date(task.reminderTime)) > today;
+
+      const reminderDate = toSafeLocalDateString(task.reminderTime);
+      return reminderDate !== null && reminderDate > today;
     });
   } catch (error) {
     console.error('Error getting upcoming tasks:', error);
@@ -301,7 +367,6 @@ export const getAllPendingTasks = async (): Promise<Task[]> => {
       if (task.repeatType === 'daily') {
         return task.lastCompletedDate !== today;
       }
-
       return !task.isCompleted;
     });
   } catch (error) {
@@ -312,12 +377,8 @@ export const getAllPendingTasks = async (): Promise<Task[]> => {
 
 export const getHistory = async (): Promise<HistoryItem[]> => {
   try {
-    const history = dedupeHistory(await readHistory());
-
-    return history.sort(
-      (a, b) =>
-        new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime()
-    );
+    const history = await readHistory();
+    return dedupeHistory(history);
   } catch (error) {
     console.error('Error getting history:', error);
     return [];
