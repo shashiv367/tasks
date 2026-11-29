@@ -1,8 +1,3 @@
-/**
- * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
- * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://reactnativeunistyles.vercel.app), etc.
- */
-
 import '@/global.css';
 
 import { Platform } from 'react-native';
@@ -22,22 +17,20 @@ export const Colors = {
     backgroundSelected: '#44403C', // Distinct selection color
     textSecondary: '#A8A29E', // Muted secondary text
   },
-} as const;
+} as const satisfies Record<'light' | 'dark', Record<string, `#${string}`>>;
 
-export type ThemeColor = keyof typeof Colors.light & keyof typeof Colors.dark;
+export type ThemeMode = keyof typeof Colors;
+export type ThemeColor = keyof typeof Colors.light;
+export type ColorPalette = (typeof Colors)[ThemeMode];
 
-export const Fonts = Platform.select({
+const FONT_FAMILIES = {
   ios: {
-    /** iOS `UIFontDescriptorSystemDesignDefault` */
     sans: 'system-ui',
-    /** iOS `UIFontDescriptorSystemDesignSerif` */
     serif: 'ui-serif',
-    /** iOS `UIFontDescriptorSystemDesignRounded` */
     rounded: 'ui-rounded',
-    /** iOS `UIFontDescriptorSystemDesignMonospaced` */
     mono: 'ui-monospace',
   },
-  default: {
+  android: {
     sans: 'normal',
     serif: 'serif',
     rounded: 'normal',
@@ -49,7 +42,17 @@ export const Fonts = Platform.select({
     rounded: 'var(--font-rounded)',
     mono: 'var(--font-mono)',
   },
-});
+  default: {
+    sans: 'normal',
+    serif: 'serif',
+    rounded: 'normal',
+    mono: 'monospace',
+  },
+} as const;
+
+export const Fonts = Platform.select(FONT_FAMILIES) ?? FONT_FAMILIES.default;
+
+export type FontFamily = keyof typeof Fonts;
 
 export const Spacing = {
   half: 2,
@@ -61,5 +64,13 @@ export const Spacing = {
   six: 64,
 } as const;
 
-export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
-export const MaxContentWidth = 800;
+export type SpacingToken = keyof typeof Spacing;
+
+export const Layout = {
+  bottomTabInset: Platform.select({ ios: 50, android: 80, default: 0 }),
+  maxContentWidth: 800,
+} as const;
+
+// Keep named exports for backwards compatibility
+export const BottomTabInset = Layout.bottomTabInset;
+export const MaxContentWidth = Layout.maxContentWidth;
